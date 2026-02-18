@@ -6,7 +6,7 @@ type Props = {
   modelName: string;
   onElementSelected: (globalId: string | null, expressId?: number) => void;
   elementsStatuses: Record<string, string>;
-  onElementsInitialized: () => void; // уведомление о том, что элементы отправлены на сервер
+  onElementsInitialized: () => void;
 };
 
 export default function IfcViewer({ modelName, onElementSelected, elementsStatuses, onElementsInitialized }: Props) {
@@ -16,7 +16,11 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
   useEffect(() => {
     if (!containerRef.current) return;
 
-    const viewer = new IfcViewerAPI({ container: containerRef.current, backgroundColor: 0xffffff });
+    const viewer = new IfcViewerAPI({
+      container: containerRef.current,
+      backgroundColor: 0xffffff,
+      useWebWorkers: false, // отключаем воркеры
+    });
     viewerRef.current = viewer;
 
     viewer.axes.setAxes();
@@ -24,33 +28,39 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
 
     (async () => {
       try {
+        console.log('1. Начинаем загрузку модели...');
         const fileUrl = await getModelFileUrl(modelName);
-        // Загружаем модель
-        await viewer.IFC.loadIfcUrl(fileUrl);
-        console.log('Model loaded');
+        console.log('2. URL файла:', fileUrl);
 
-        // Настройка камеры (для версии 0.0.69)
-        if (viewer.camera) {
-          viewer.camera.updateAspect();
-          viewer.camera.setPosition({ x: 10, y: 10, z: 10 });
-          viewer.camera.target.set(0, 0, 0);
+        console.log('3. Вызываем viewer.IFC.loadIfcUrl...');
+        // Загружаем напрямую через URL (не ждём, так как это не Promise)
+        viewer.IFC.loadIfcUrl(fileUrl);
+
+        // Ждём, пока модель появится в сцене
+        console.log('4. Ожидаем появления модели...');
+        const modelLoaded = await waitForModel(viewer, 15000);
+        if (!modelLoaded) {
+          throw new Error('Модель не загрузилась в течение 15 секунд');
         }
+        console.log('5. ✅ Модель успешно загружена!');
 
-        // --- Сбор всех элементов и отправка на сервер ---
+        // Подгоняем камеру
+        viewer.camera.fitToScene();
+
+        // Собираем элементы и отправляем на сервер
         const elementsData = await getAllElementsWithGlobalId(viewer);
         if (elementsData.length > 0) {
           await initModelOnServer(modelName, elementsData);
-          console.log(`Sent ${elementsData.length} elements to server`);
-          onElementsInitialized(); // сообщаем App, что элементы созданы
+          console.log(`Отправлено ${elementsData.length} элементов на сервер`);
+          onElementsInitialized();
         } else {
-          console.warn('No elements with GlobalId found in IFC');
+          console.warn('Не найдено элементов с GlobalId в IFC');
         }
       } catch (error) {
-        console.error('Error during model initialization:', error);
+        console.error('❌ Ошибка загрузки IFC:', error);
       }
     })();
 
-    // Обработчик клика для выбора элемента
     const handleClick = async (event: MouseEvent) => {
       if (!viewerRef.current) return;
       try {
@@ -61,7 +71,6 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
         }
         const { modelID, id: expressID } = result;
         const props = await viewerRef.current.IFC.getProperties(modelID, expressID, true);
-        // Извлекаем GlobalId
         let globalId: string | null = null;
         if (props && props.GlobalId) {
           if (typeof props.GlobalId === 'object' && props.GlobalId.value) {
@@ -71,12 +80,12 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
           }
         }
         if (!globalId) {
-          console.warn('No GlobalId found for this element, using expressID as fallback');
+          console.warn('GlobalId не найден, используем expressID как запасной');
           globalId = `express_${expressID}`;
         }
         onElementSelected(globalId, expressID);
       } catch (e) {
-        console.error('Pick error', e);
+        console.error('Ошибка выбора элемента:', e);
       }
     };
 
@@ -86,28 +95,40 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
       window.removeEventListener('click', handleClick);
       viewer.dispose();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []); // Пустой массив зависимостей – эффект срабатывает только один раз при монтировании
+  }, []);
 
-  // Здесь можно добавить подсветку статусов, когда у вас будет маппинг globalId → expressID
-  // Пока заглушка
+  // Заглушка для подсветки статусов (пока не реализовано)
   useEffect(() => {
     if (!viewerRef.current || Object.keys(elementsStatuses).length === 0) return;
-    // TODO: реализовать подсветку с помощью viewer.IFC.createSubset()
+    // TODO: реализовать подсветку через viewer.IFC.createSubset()
   }, [elementsStatuses]);
 
   return <div ref={containerRef} style={{ width: '100%', height: '100vh' }} />;
 }
 
-// Вспомогательная функция для обхода всех элементов IFC и получения GlobalId + expressID
+// Функция ожидания появления модели в сцене
+function waitForModel(viewer: IfcViewerAPI, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const startTime = Date.now();
+    const interval = setInterval(() => {
+      // Проверяем, есть ли загруженные модели
+      if (viewer.context.items.ifcModels.length > 0) {
+        clearInterval(interval);
+        resolve(true);
+      } else if (Date.now() - startTime > timeoutMs) {
+        clearInterval(interval);
+        resolve(false);
+      }
+    }, 200);
+  });
+}
+
 async function getAllElementsWithGlobalId(viewer: IfcViewerAPI): Promise<Array<{ globalId: string; expressId: number }>> {
   const elements: Array<{ globalId: string; expressId: number }> = [];
   try {
-    // Получаем все загруженные модели (обычно одна)
     const models = viewer.context.items.ifcModels;
     for (const model of models) {
       const modelID = model.modelID;
-      // Получаем все expressID для типа IFCELEMENT (можно расширить до IFCPRODUCT)
       const allExpressIDs = await viewer.IFC.getAllItemsOfType(modelID, 'IFCELEMENT', false);
       for (const expressID of allExpressIDs) {
         try {
@@ -124,13 +145,12 @@ async function getAllElementsWithGlobalId(viewer: IfcViewerAPI): Promise<Array<{
             }
           }
         } catch (err) {
-          // Пропускаем элементы, у которых нет свойств
-          console.warn(`Skipping element ${expressID}:`, err);
+          // игнорируем ошибки отдельных элементов
         }
       }
     }
   } catch (e) {
-    console.error('Failed to traverse model:', e);
+    console.error('Ошибка обхода модели:', e);
   }
   return elements;
 }

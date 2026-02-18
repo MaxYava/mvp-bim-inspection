@@ -3,7 +3,6 @@ const { v4: uuidv4 } = require('uuid');
 const path = require('path');
 const http = require('http');
 const cors = require('cors');
-const multer = require('multer'); // не используется, но оставим
 
 const { db, init } = require('./db');
 
@@ -18,8 +17,17 @@ const io = require('socket.io')(server, {
 app.use(cors());
 app.use(express.json());
 
-// static serve for models
-app.use('/models', express.static(path.join(__dirname, 'models')));
+// Важно: явно указываем MIME-тип для .wasm файлов
+express.static.mime.define({ 'application/wasm': ['wasm'] });
+
+// Статическая раздача моделей с правильными заголовками для .wasm
+app.use('/models', express.static(path.join(__dirname, 'models'), {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('.wasm')) {
+      res.set('Content-Type', 'application/wasm');
+    }
+  }
+}));
 
 // ---------- SIMPLE ROUTES ----------
 
@@ -34,17 +42,14 @@ app.get('/api/models', (req, res) => {
 // GET /api/models/:name/file -> returns file url (we serve under /models/)
 app.get('/api/models/:name/file', (req, res) => {
   const name = req.params.name;
-  // for simplicity, serve /models/:name directly
   res.redirect(`/models/${encodeURIComponent(name)}`);
 });
 
 // POST /api/models/:name/init
-// body: { elements: [ { globalId, expressId } ] }
 app.post('/api/models/:name/init', (req, res) => {
   const modelName = req.params.name;
   const elements = req.body.elements || [];
 
-  // find model by name or create
   db.get('SELECT id FROM models WHERE name = ?', [modelName], (err, row) => {
     if (err) return res.status(500).json({ error: err.message });
 
@@ -82,7 +87,6 @@ app.post('/api/models/:name/init', (req, res) => {
           );
         });
         stmt.finalize(() => {
-          // return elements for model
           db.all('SELECT * FROM elements WHERE model_id = ?', [modelId], (err3, rows) => {
             if (err3) return res.status(500).json({ error: err3.message });
             res.json({ modelId, elements: rows });
@@ -113,7 +117,6 @@ app.get('/api/models/:name/elements', (req, res) => {
 });
 
 // POST /api/elements/:globalId/status
-// body: { newStatus, userName }
 app.post('/api/elements/:globalId/status', (req, res) => {
   const globalId = req.params.globalId;
   const { newStatus, userName } = req.body;
@@ -127,14 +130,12 @@ app.post('/api/elements/:globalId/status', (req, res) => {
       [newStatus, userName || null, now, el.id],
       function (err2) {
         if (err2) return res.status(500).json({ error: err2.message });
-        // insert into history
         const histId = uuidv4();
         db.run(
           'INSERT INTO status_history (id, element_id, old_status, new_status, user_name, timestamp) VALUES (?, ?, ?, ?, ?, ?)',
           [histId, el.id, oldStatus, newStatus, userName || null, now],
           (err3) => {
             if (err3) return res.status(500).json({ error: err3.message });
-            // emit event
             io.emit('elementUpdated', { globalId, newStatus, userName, last_modified_at: now });
             res.json({ success: true });
           }
@@ -145,7 +146,6 @@ app.post('/api/elements/:globalId/status', (req, res) => {
 });
 
 // POST /api/elements/:globalId/comment
-// body: { text, authorName, status }
 app.post('/api/elements/:globalId/comment', (req, res) => {
   const globalId = req.params.globalId;
   const { text, authorName, status } = req.body;
@@ -153,14 +153,12 @@ app.post('/api/elements/:globalId/comment', (req, res) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!el) return res.status(404).json({ error: 'Element not found' });
     const now = new Date().toISOString();
-    // insert comment
     const commentId = uuidv4();
     db.run(
       'INSERT INTO comments (id, element_id, author_name, text, created_at, status_at_moment) VALUES (?, ?, ?, ?, ?, ?)',
       [commentId, el.id, authorName || null, text || '', now, status || null],
       (err2) => {
         if (err2) return res.status(500).json({ error: err2.message });
-        // optionally update status
         if (status) {
           db.run(
             'UPDATE elements SET current_status = ?, last_modified_by = ?, last_modified_at = ? WHERE id = ?',
@@ -214,21 +212,19 @@ app.get('/api/elements/:globalId/history', (req, res) => {
   });
 });
 
-// simple health
+// health
 app.get('/health', (req, res) => res.json({ ok: true }));
 
-// Socket.IO connection
+// Socket.IO
 io.on('connection', (socket) => {
   console.log('Socket connected', socket.id);
   socket.on('disconnect', () => console.log('Socket disconnected', socket.id));
 });
 
-// Global error handler (добавлено для отладки)
 process.on('uncaughtException', (err) => {
   console.error('Uncaught Exception:', err);
 });
 
-// Start server
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
   console.log(`Backend listening on http://localhost:${PORT}`);

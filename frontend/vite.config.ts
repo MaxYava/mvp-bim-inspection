@@ -1,23 +1,23 @@
+import wasm from 'vite-plugin-wasm';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), wasm()],
   server: {
     port: 5173,
-    proxy: {
-      '/api': 'http://localhost:3000',
-      '/models': 'http://localhost:3000',
-    },
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',
     },
   },
   optimizeDeps: {
-    exclude: ['web-ifc-viewer'],
+    exclude: ['web-ifc'],
   },
-  assetsInclude: ['**/*.wasm'],
+  worker: {
+    format: 'es',
+    plugins: () => [wasm()],
+  },
   configureServer(server) {
     server.middlewares.use((req, res, next) => {
       if (req.url?.endsWith('.wasm')) {

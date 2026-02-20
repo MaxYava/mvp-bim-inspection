@@ -1,3 +1,8 @@
+// Отключаем многопоточность ДО импорта библиотеки
+if (typeof window !== 'undefined') {
+  (window as any).__USE_WEB_IFC_MT__ = false;
+}
+
 import React, { useEffect, useRef } from 'react';
 import { IfcViewerAPI } from 'web-ifc-viewer';
 import { getModelFileUrl, initModelOnServer } from './api';
@@ -16,48 +21,59 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
   useEffect(() => {
     if (!containerRef.current) return;
 
-    const viewer = new IfcViewerAPI({
-      container: containerRef.current,
-      backgroundColor: 0xffffff,
-      useWebWorkers: false, // отключаем воркеры
-    });
+    const viewer = new IfcViewerAPI({ container: containerRef.current, backgroundColor: 0xffffff });
     viewerRef.current = viewer;
+
+    // Указываем путь к wasm (корень сайта)
+    viewer.IFC.setWasmPath('/');
 
     viewer.axes.setAxes();
     viewer.grid.setGrid();
 
     (async () => {
       try {
-        console.log('1. Начинаем загрузку модели...');
+        console.log('1️⃣ Получение URL модели...');
         const fileUrl = await getModelFileUrl(modelName);
-        console.log('2. URL файла:', fileUrl);
+        console.log('   ✅ URL:', fileUrl);
 
-        console.log('3. Вызываем viewer.IFC.loadIfcUrl...');
-        // Загружаем напрямую через URL (не ждём, так как это не Promise)
-        viewer.IFC.loadIfcUrl(fileUrl);
+        console.log('2️⃣ Проверка доступности файла (HEAD)...');
+        const headResponse = await fetch(fileUrl, { method: 'HEAD' });
+        if (!headResponse.ok) throw new Error(`Файл не найден (${headResponse.status})`);
+        console.log('   ✅ Файл доступен');
 
-        // Ждём, пока модель появится в сцене
-        console.log('4. Ожидаем появления модели...');
-        const modelLoaded = await waitForModel(viewer, 15000);
-        if (!modelLoaded) {
-          throw new Error('Модель не загрузилась в течение 15 секунд');
+        console.log('3️⃣ Загрузка модели через loadIfcUrl...');
+        await viewer.IFC.loadIfcUrl(fileUrl);
+        console.log('   ✅ Модель загружена');
+
+        // Проверка, что модель в сцене
+        if (viewer.context.items.ifcModels.length === 0) {
+          throw new Error('Модель не добавлена в сцену');
         }
-        console.log('5. ✅ Модель успешно загружена!');
 
-        // Подгоняем камеру
-        viewer.camera.fitToScene();
+        console.log('4️⃣ Настройка камеры...');
+        if (viewer.camera) {
+          viewer.camera.updateAspect();
+          viewer.camera.setPosition({ x: 10, y: 10, z: 10 });
+          viewer.camera.target.set(0, 0, 0);
+        }
+        console.log('   ✅ Камера настроена');
 
-        // Собираем элементы и отправляем на сервер
+        console.log('5️⃣ Сбор элементов с GlobalId...');
         const elementsData = await getAllElementsWithGlobalId(viewer);
+        console.log(`   ✅ Найдено элементов с GlobalId: ${elementsData.length}`);
+
         if (elementsData.length > 0) {
+          console.log('6️⃣ Отправка на сервер...');
           await initModelOnServer(modelName, elementsData);
-          console.log(`Отправлено ${elementsData.length} элементов на сервер`);
+          console.log('   ✅ Данные отправлены');
           onElementsInitialized();
         } else {
-          console.warn('Не найдено элементов с GlobalId в IFC');
+          console.warn('⚠️ В модели нет элементов с GlobalId');
         }
+
+        console.log('🎉 Готово!');
       } catch (error) {
-        console.error('❌ Ошибка загрузки IFC:', error);
+        console.error('❌ Ошибка загрузки модели:', error);
       }
     })();
 
@@ -80,12 +96,12 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
           }
         }
         if (!globalId) {
-          console.warn('GlobalId не найден, используем expressID как запасной');
+          console.warn('⚠️ GlobalId не найден, используется expressID');
           globalId = `express_${expressID}`;
         }
         onElementSelected(globalId, expressID);
       } catch (e) {
-        console.error('Ошибка выбора элемента:', e);
+        console.error('❌ Ошибка при выборе элемента:', e);
       }
     };
 
@@ -95,9 +111,10 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
       window.removeEventListener('click', handleClick);
       viewer.dispose();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Заглушка для подсветки статусов (пока не реализовано)
+  // Подсветка статусов (пока заглушка)
   useEffect(() => {
     if (!viewerRef.current || Object.keys(elementsStatuses).length === 0) return;
     // TODO: реализовать подсветку через viewer.IFC.createSubset()
@@ -106,23 +123,7 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
   return <div ref={containerRef} style={{ width: '100%', height: '100vh' }} />;
 }
 
-// Функция ожидания появления модели в сцене
-function waitForModel(viewer: IfcViewerAPI, timeoutMs: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const startTime = Date.now();
-    const interval = setInterval(() => {
-      // Проверяем, есть ли загруженные модели
-      if (viewer.context.items.ifcModels.length > 0) {
-        clearInterval(interval);
-        resolve(true);
-      } else if (Date.now() - startTime > timeoutMs) {
-        clearInterval(interval);
-        resolve(false);
-      }
-    }, 200);
-  });
-}
-
+// Вспомогательная функция для получения всех GlobalId из модели
 async function getAllElementsWithGlobalId(viewer: IfcViewerAPI): Promise<Array<{ globalId: string; expressId: number }>> {
   const elements: Array<{ globalId: string; expressId: number }> = [];
   try {
@@ -145,12 +146,12 @@ async function getAllElementsWithGlobalId(viewer: IfcViewerAPI): Promise<Array<{
             }
           }
         } catch (err) {
-          // игнорируем ошибки отдельных элементов
+          // Игнорируем элементы без свойств
         }
       }
     }
   } catch (e) {
-    console.error('Ошибка обхода модели:', e);
+    console.error('Ошибка при обходе модели:', e);
   }
   return elements;
 }

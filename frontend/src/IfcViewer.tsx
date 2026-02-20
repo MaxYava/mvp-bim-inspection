@@ -3,20 +3,47 @@ if (typeof window !== 'undefined') {
   (window as any).__USE_WEB_IFC_MT__ = false;
 }
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, forwardRef, useImperativeHandle } from 'react';
 import { IfcViewerAPI } from 'web-ifc-viewer';
 import { getModelFileUrl, initModelOnServer } from './api';
 
 type Props = {
-  modelName: string;
-  onElementSelected: (globalId: string | null, expressId?: number) => void;
-  elementsStatuses: Record<string, string>;
-  onElementsInitialized: () => void;
+  onElementSelected: (modelId: string | null, globalId: string | null, expressId?: number) => void;
+  onModelLoaded: (modelId: string, modelName: string) => void;
 };
 
-export default function IfcViewer({ modelName, onElementSelected, elementsStatuses, onElementsInitialized }: Props) {
+export type IfcViewerHandle = {
+  loadModel: (modelName: string) => Promise<void>;
+};
+
+const IfcViewer = forwardRef<IfcViewerHandle, Props>(({ onElementSelected, onModelLoaded }, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<IfcViewerAPI | null>(null);
+  // Связь между числовым modelID (из web-ifc) и UUID модели из БД
+  const modelMapRef = useRef<Map<number, string>>(new Map());
+
+  useImperativeHandle(ref, () => ({
+    async loadModel(modelName: string) {
+      if (!viewerRef.current) return;
+      try {
+        const fileUrl = await getModelFileUrl(modelName);
+        await viewerRef.current.IFC.loadIfcUrl(fileUrl);
+        const models = viewerRef.current.context.items.ifcModels;
+        const model = models[models.length - 1];
+        const modelID = model.modelID;
+
+        // Получаем все элементы модели для инициализации на сервере
+        const elementsData = await getAllElementsWithGlobalId(viewerRef.current, modelID);
+        const result = await initModelOnServer(modelName, elementsData);
+        const modelId = result.modelId; // UUID из БД
+
+        modelMapRef.current.set(modelID, modelId);
+        onModelLoaded(modelId, modelName);
+      } catch (error) {
+        console.error('Ошибка загрузки модели:', error);
+      }
+    }
+  }));
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -24,68 +51,31 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
     const viewer = new IfcViewerAPI({ container: containerRef.current, backgroundColor: 0xffffff });
     viewerRef.current = viewer;
 
-    // Указываем путь к wasm (корень сайта)
     viewer.IFC.setWasmPath('/');
-
     viewer.axes.setAxes();
     viewer.grid.setGrid();
 
-    (async () => {
-      try {
-        console.log('1️⃣ Получение URL модели...');
-        const fileUrl = await getModelFileUrl(modelName);
-        console.log('   ✅ URL:', fileUrl);
-
-        console.log('2️⃣ Проверка доступности файла (HEAD)...');
-        const headResponse = await fetch(fileUrl, { method: 'HEAD' });
-        if (!headResponse.ok) throw new Error(`Файл не найден (${headResponse.status})`);
-        console.log('   ✅ Файл доступен');
-
-        console.log('3️⃣ Загрузка модели через loadIfcUrl...');
-        await viewer.IFC.loadIfcUrl(fileUrl);
-        console.log('   ✅ Модель загружена');
-
-        // Проверка, что модель в сцене
-        if (viewer.context.items.ifcModels.length === 0) {
-          throw new Error('Модель не добавлена в сцену');
-        }
-
-        console.log('4️⃣ Настройка камеры...');
-        if (viewer.camera) {
-          viewer.camera.updateAspect();
-          viewer.camera.setPosition({ x: 10, y: 10, z: 10 });
-          viewer.camera.target.set(0, 0, 0);
-        }
-        console.log('   ✅ Камера настроена');
-
-        console.log('5️⃣ Сбор элементов с GlobalId...');
-        const elementsData = await getAllElementsWithGlobalId(viewer);
-        console.log(`   ✅ Найдено элементов с GlobalId: ${elementsData.length}`);
-
-        if (elementsData.length > 0) {
-          console.log('6️⃣ Отправка на сервер...');
-          await initModelOnServer(modelName, elementsData);
-          console.log('   ✅ Данные отправлены');
-          onElementsInitialized();
-        } else {
-          console.warn('⚠️ В модели нет элементов с GlobalId');
-        }
-
-        console.log('🎉 Готово!');
-      } catch (error) {
-        console.error('❌ Ошибка загрузки модели:', error);
-      }
-    })();
+    // Настройка камеры
+    if (viewer.camera) {
+      viewer.camera.updateAspect();
+      viewer.camera.setPosition({ x: 10, y: 10, z: 10 });
+      viewer.camera.target.set(0, 0, 0);
+    }
 
     const handleClick = async (event: MouseEvent) => {
       if (!viewerRef.current) return;
       try {
         const result = await viewerRef.current.IFC.selector.pickIfcItem();
         if (!result) {
-          onElementSelected(null);
+          onElementSelected(null, null);
           return;
         }
         const { modelID, id: expressID } = result;
+        const modelId = modelMapRef.current.get(modelID);
+        if (!modelId) {
+          console.warn('Модель не найдена в modelMap');
+          return;
+        }
         const props = await viewerRef.current.IFC.getProperties(modelID, expressID, true);
         let globalId: string | null = null;
         if (props && props.GlobalId) {
@@ -96,12 +86,12 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
           }
         }
         if (!globalId) {
-          console.warn('⚠️ GlobalId не найден, используется expressID');
+          console.warn('GlobalId не найден, используется expressID');
           globalId = `express_${expressID}`;
         }
-        onElementSelected(globalId, expressID);
+        onElementSelected(modelId, globalId, expressID);
       } catch (e) {
-        console.error('❌ Ошибка при выборе элемента:', e);
+        console.error('Ошибка при выборе элемента:', e);
       }
     };
 
@@ -114,40 +104,32 @@ export default function IfcViewer({ modelName, onElementSelected, elementsStatus
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Подсветка статусов (пока заглушка)
-  useEffect(() => {
-    if (!viewerRef.current || Object.keys(elementsStatuses).length === 0) return;
-    // TODO: реализовать подсветку через viewer.IFC.createSubset()
-  }, [elementsStatuses]);
-
   return <div ref={containerRef} style={{ width: '100%', height: '100vh' }} />;
-}
+});
 
-// Вспомогательная функция для получения всех GlobalId из модели
-async function getAllElementsWithGlobalId(viewer: IfcViewerAPI): Promise<Array<{ globalId: string; expressId: number }>> {
+export default IfcViewer;
+
+// Вспомогательная функция для получения всех GlobalId из модели по modelID
+async function getAllElementsWithGlobalId(viewer: IfcViewerAPI, modelID: number): Promise<Array<{ globalId: string; expressId: number }>> {
   const elements: Array<{ globalId: string; expressId: number }> = [];
   try {
-    const models = viewer.context.items.ifcModels;
-    for (const model of models) {
-      const modelID = model.modelID;
-      const allExpressIDs = await viewer.IFC.getAllItemsOfType(modelID, 'IFCELEMENT', false);
-      for (const expressID of allExpressIDs) {
-        try {
-          const props = await viewer.IFC.getProperties(modelID, expressID, true);
-          if (props && props.GlobalId) {
-            let globalId: string | null = null;
-            if (typeof props.GlobalId === 'object' && props.GlobalId.value) {
-              globalId = props.GlobalId.value;
-            } else if (typeof props.GlobalId === 'string') {
-              globalId = props.GlobalId;
-            }
-            if (globalId) {
-              elements.push({ globalId, expressId: expressID });
-            }
+    const allExpressIDs = await viewer.IFC.getAllItemsOfType(modelID, 'IFCELEMENT', false);
+    for (const expressID of allExpressIDs) {
+      try {
+        const props = await viewer.IFC.getProperties(modelID, expressID, true);
+        if (props && props.GlobalId) {
+          let globalId: string | null = null;
+          if (typeof props.GlobalId === 'object' && props.GlobalId.value) {
+            globalId = props.GlobalId.value;
+          } else if (typeof props.GlobalId === 'string') {
+            globalId = props.GlobalId;
           }
-        } catch (err) {
-          // Игнорируем элементы без свойств
+          if (globalId) {
+            elements.push({ globalId, expressId: expressID });
+          }
         }
+      } catch (err) {
+        // Игнорируем элементы без свойств
       }
     }
   } catch (e) {

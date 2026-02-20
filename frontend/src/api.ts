@@ -1,7 +1,11 @@
 const API_BASE = (import.meta.env.VITE_API_BASE || 'http://localhost:3000') as string;
 
+export async function getAvailableModels(): Promise<string[]> {
+  const res = await fetch(`${API_BASE}/api/models`);
+  return res.json();
+}
+
 export async function getModelFileUrl(name: string) {
-  // returns redirecting url
   return `${API_BASE}/models/${encodeURIComponent(name)}`;
 }
 
@@ -11,7 +15,7 @@ export async function initModelOnServer(name: string, elements: Array<{ globalId
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ elements })
   });
-  return res.json();
+  return res.json(); // { modelId, elements }
 }
 
 export async function fetchElements(name: string) {
@@ -19,8 +23,8 @@ export async function fetchElements(name: string) {
   return res.json();
 }
 
-export async function postStatus(globalId: string, newStatus: string, userName: string | null) {
-  const res = await fetch(`${API_BASE}/api/elements/${encodeURIComponent(globalId)}/status`, {
+export async function postStatus(modelId: string, globalId: string, newStatus: string, userName: string | null) {
+  const res = await fetch(`${API_BASE}/api/models/${encodeURIComponent(modelId)}/elements/${encodeURIComponent(globalId)}/status`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ newStatus, userName })
@@ -28,8 +32,8 @@ export async function postStatus(globalId: string, newStatus: string, userName: 
   return res.json();
 }
 
-export async function postComment(globalId: string, text: string, authorName: string | null, status?: string) {
-  const res = await fetch(`${API_BASE}/api/elements/${encodeURIComponent(globalId)}/comment`, {
+export async function postComment(modelId: string, globalId: string, text: string, authorName: string | null, status?: string) {
+  const res = await fetch(`${API_BASE}/api/models/${encodeURIComponent(modelId)}/elements/${encodeURIComponent(globalId)}/comment`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, authorName, status })
@@ -37,12 +41,12 @@ export async function postComment(globalId: string, text: string, authorName: st
   return res.json();
 }
 
-export async function fetchComments(globalId: string) {
-  const res = await fetch(`${API_BASE}/api/elements/${encodeURIComponent(globalId)}/comments`);
+export async function fetchComments(modelId: string, globalId: string) {
+  const res = await fetch(`${API_BASE}/api/models/${encodeURIComponent(modelId)}/elements/${encodeURIComponent(globalId)}/comments`);
   return res.json();
 }
 
-export async function fetchHistory(globalId: string) {
-  const res = await fetch(`${API_BASE}/api/elements/${encodeURIComponent(globalId)}/history`);
+export async function fetchHistory(modelId: string, globalId: string) {
+  const res = await fetch(`${API_BASE}/api/models/${encodeURIComponent(modelId)}/elements/${encodeURIComponent(globalId)}/history`);
   return res.json();
 }

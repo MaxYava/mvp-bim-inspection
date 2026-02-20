@@ -1,7 +1,14 @@
-import React, { useEffect, useState } from 'react';
-import IfcViewer from './IfcViewer';
+import React, { useEffect, useState, useRef } from 'react';
+import IfcViewer, { IfcViewerHandle } from './IfcViewer';
 import io from 'socket.io-client';
-import { fetchElements, postStatus, postComment, fetchComments, fetchHistory } from './api';
+import { 
+  getAvailableModels, 
+  fetchElements, 
+  postStatus, 
+  postComment, 
+  fetchComments, 
+  fetchHistory 
+} from './api';
 
 const SOCKET_URL = (import.meta.env.VITE_API_BASE || 'http://localhost:3000') as string;
 const socket = io(SOCKET_URL);
@@ -14,15 +21,23 @@ type ElementRow = {
   current_status: string;
 };
 
+type ModelInfo = {
+  id: string;      // UUID из БД
+  name: string;    // имя файла
+};
+
 export default function App() {
-  const modelName = 'sample.ifc'; // имя файла, должен лежать в backend/models/
   const [role, setRole] = useState<'inspector' | 'fixer'>(() => (localStorage.getItem('role') as 'inspector' | 'fixer') || 'inspector');
   const [userName, setUserName] = useState<string>(() => localStorage.getItem('userName') || 'user1');
-  const [elements, setElements] = useState<Record<string, ElementRow>>({});
-  const [selectedGlobalId, setSelectedGlobalId] = useState<string | null>(null);
-  const [comments, setComments] = useState<Array<any>>([]);
-  const [history, setHistory] = useState<Array<any>>([]);
+  const [availableModels, setAvailableModels] = useState<string[]>([]); // имена файлов в папке models
+  const [loadedModels, setLoadedModels] = useState<ModelInfo[]>([]);    // модели, уже загруженные в БД
+  const [elementsMap, setElementsMap] = useState<Record<string, Record<string, ElementRow>>>({}); // modelId -> globalId -> row
+  const [selectedElement, setSelectedElement] = useState<{ modelId: string; globalId: string } | null>(null);
+  const [comments, setComments] = useState<any[]>([]);
+  const [history, setHistory] = useState<any[]>([]);
   const [commentText, setCommentText] = useState('');
+
+  const viewerRef = useRef<IfcViewerHandle>(null);
 
   useEffect(() => {
     localStorage.setItem('role', role);
@@ -32,85 +47,110 @@ export default function App() {
     localStorage.setItem('userName', userName);
   }, [userName]);
 
-  // Загружаем существующие элементы с сервера при старте
+  // Загружаем список доступных файлов из папки models
   useEffect(() => {
-    reloadElements();
+    getAvailableModels().then(setAvailableModels).catch(console.error);
   }, []);
 
-  async function reloadElements() {
-    try {
-      const res = await fetchElements(modelName);
-      if (res.elements && res.elements.length > 0) {
-        const map: Record<string, ElementRow> = {};
-        res.elements.forEach((el: any) => {
-          map[el.global_id] = el;
+  // Загружаем уже загруженные модели из БД (при старте)
+  useEffect(() => {
+    fetch('/api/models/db')
+      .then(res => res.json())
+      .then((models: ModelInfo[]) => {
+        setLoadedModels(models);
+        // Загружаем элементы для каждой модели
+        models.forEach(model => {
+          fetchElements(model.name).then(res => {
+            const map: Record<string, ElementRow> = {};
+            res.elements.forEach((el: any) => {
+              map[el.global_id] = el;
+            });
+            setElementsMap(prev => ({ ...prev, [model.id]: map }));
+          });
         });
-        setElements(map);
-      } else {
-        console.log('No elements yet, they will be added after model loads');
-      }
-    } catch (error) {
-      console.error('Failed to fetch elements:', error);
-    }
-  }
+      })
+      .catch(console.error);
+  }, []);
 
   // socket updates
   useEffect(() => {
     socket.on('elementUpdated', (data: any) => {
-      const { globalId, newStatus, userName: u, last_modified_at } = data;
-      setElements(prev => {
-        const el = prev[globalId];
-        if (!el) return prev;
-        return { ...prev, [globalId]: { ...el, current_status: newStatus, last_modified_by: u, last_modified_at } };
+      const { modelId, globalId, newStatus, userName: u, last_modified_at } = data;
+      setElementsMap(prev => {
+        const modelMap = prev[modelId];
+        if (!modelMap || !modelMap[globalId]) return prev;
+        return {
+          ...prev,
+          [modelId]: {
+            ...modelMap,
+            [globalId]: { ...modelMap[globalId], current_status: newStatus, last_modified_by: u, last_modified_at }
+          }
+        };
       });
-      if (selectedGlobalId === globalId) {
-        loadComments(globalId);
-        loadHistory(globalId);
+      if (selectedElement && selectedElement.modelId === modelId && selectedElement.globalId === globalId) {
+        loadCommentsAndHistory(modelId, globalId);
       }
     });
     socket.on('commentAdded', (data: any) => {
-      const { globalId } = data;
-      if (selectedGlobalId === globalId) loadComments(globalId);
+      const { modelId, globalId } = data;
+      if (selectedElement && selectedElement.modelId === modelId && selectedElement.globalId === globalId) {
+        loadCommentsAndHistory(modelId, globalId);
+      }
     });
     return () => {
       socket.off('elementUpdated');
       socket.off('commentAdded');
     };
-  }, [selectedGlobalId]);
+  }, [selectedElement]);
 
-  async function onElementSelected(globalId: string | null) {
-    setSelectedGlobalId(globalId);
-    setCommentText('');
-    if (globalId) {
-      await loadComments(globalId);
-      await loadHistory(globalId);
+  async function loadCommentsAndHistory(modelId: string, globalId: string) {
+    const commentsRes = await fetchComments(modelId, globalId);
+    setComments(commentsRes.comments || []);
+    const historyRes = await fetchHistory(modelId, globalId);
+    setHistory(historyRes.history || []);
+  }
+
+  const handleElementSelected = (modelId: string | null, globalId: string | null, expressId?: number) => {
+    if (modelId && globalId) {
+      setSelectedElement({ modelId, globalId });
+      loadCommentsAndHistory(modelId, globalId);
     } else {
+      setSelectedElement(null);
       setComments([]);
       setHistory([]);
     }
-  }
+  };
 
-  async function loadComments(globalId: string) {
-    const res = await fetchComments(globalId);
-    setComments(res.comments || []);
-  }
-  async function loadHistory(globalId: string) {
-    const res = await fetchHistory(globalId);
-    setHistory(res.history || []);
-  }
+  const handleModelLoaded = (modelId: string, modelName: string) => {
+    setLoadedModels(prev => [...prev, { id: modelId, name: modelName }]);
+    // Загружаем элементы для новой модели
+    fetchElements(modelName).then(res => {
+      const map: Record<string, ElementRow> = {};
+      res.elements.forEach((el: any) => {
+        map[el.global_id] = el;
+      });
+      setElementsMap(prev => ({ ...prev, [modelId]: map }));
+    });
+  };
 
-  async function changeStatus(newStatus: string) {
-    if (!selectedGlobalId) return alert('Сначала выберите элемент в 3D-вьювере');
-    await postStatus(selectedGlobalId, newStatus, userName);
+  const loadModel = async (modelName: string) => {
+    if (viewerRef.current) {
+      await viewerRef.current.loadModel(modelName);
+    }
+  };
+
+  const changeStatus = async (newStatus: string) => {
+    if (!selectedElement) return alert('Сначала выберите элемент в 3D-вьювере');
+    await postStatus(selectedElement.modelId, selectedElement.globalId, newStatus, userName);
     // сокет обновит map
-  }
+  };
 
-  async function sendComment(withStatus?: string) {
-    if (!selectedGlobalId) return alert('Выберите элемент');
-    await postComment(selectedGlobalId, commentText, userName, withStatus);
+  const sendComment = async (withStatus?: string) => {
+    if (!selectedElement) return alert('Выберите элемент');
+    await postComment(selectedElement.modelId, selectedElement.globalId, commentText, userName, withStatus);
     setCommentText('');
-    await loadComments(selectedGlobalId);
-  }
+    await loadCommentsAndHistory(selectedElement.modelId, selectedElement.globalId);
+  };
 
   return (
     <div className="app">
@@ -127,23 +167,38 @@ export default function App() {
           </select>
         </div>
         <div className="role-indicator">Текущая роль: {role === 'inspector' ? 'Проверяющий' : 'Исправляющий'}</div>
+        <div style={{ marginLeft: 20 }}>
+          <span>Доступные модели:</span>
+          {availableModels.map(name => (
+            <button key={name} onClick={() => loadModel(name)} style={{ marginLeft: 8 }}>
+              {name}
+            </button>
+          ))}
+        </div>
+        <div style={{ marginLeft: 20 }}>
+          <span>Загруженные:</span>
+          {loadedModels.map(m => (
+            <span key={m.id} style={{ marginLeft: 8, background: '#eee', padding: '2px 6px', borderRadius: 4 }}>
+              {m.name}
+            </span>
+          ))}
+        </div>
       </div>
 
       <div className="main">
         <div className="viewer">
-          <IfcViewer 
-            modelName={modelName} 
-            onElementSelected={onElementSelected} 
-            elementsStatuses={Object.fromEntries(Object.entries(elements).map(([k,v]) => [k, v.current_status]))}
-            onElementsInitialized={reloadElements}  // новый пропс
+          <IfcViewer
+            ref={viewerRef}
+            onElementSelected={handleElementSelected}
+            onModelLoaded={handleModelLoaded}
           />
         </div>
 
         <div className="panel">
-          <h3>Элемент: {selectedGlobalId || '-'}</h3>
+          <h3>Элемент: {selectedElement ? `${selectedElement.modelId.slice(0,8)}/${selectedElement.globalId}` : '-'}</h3>
           <div>
             <strong>Текущий статус:</strong>{' '}
-            {selectedGlobalId ? (elements[selectedGlobalId]?.current_status || 'NOT_CHECKED') : '-'}
+            {selectedElement ? (elementsMap[selectedElement.modelId]?.[selectedElement.globalId]?.current_status || 'NOT_CHECKED') : '-'}
           </div>
 
           <div className="actions">

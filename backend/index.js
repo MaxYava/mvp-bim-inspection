@@ -3,6 +3,7 @@ const { v4: uuidv4 } = require('uuid');
 const path = require('path');
 const http = require('http');
 const cors = require('cors');
+const fs = require('fs').promises;
 
 const { db, init } = require('./db');
 
@@ -17,9 +18,6 @@ const io = require('socket.io')(server, {
 app.use(cors());
 app.use(express.json());
 
-// Важно: явно указываем MIME-тип для .wasm файлов
-express.static.mime.define({ 'application/wasm': ['wasm'] });
-
 // Статическая раздача моделей с правильными заголовками для .wasm
 app.use('/models', express.static(path.join(__dirname, 'models'), {
   setHeaders: (res, filePath) => {
@@ -31,9 +29,20 @@ app.use('/models', express.static(path.join(__dirname, 'models'), {
 
 // ---------- SIMPLE ROUTES ----------
 
-// GET /api/models  -> list available models
-app.get('/api/models', (req, res) => {
-  db.all('SELECT id, name FROM models', [], (err, rows) => {
+// GET /api/models -> list available models (files in models folder)
+app.get('/api/models', async (req, res) => {
+  try {
+    const files = await fs.readdir(path.join(__dirname, 'models'));
+    const ifcFiles = files.filter(f => f.toLowerCase().endsWith('.ifc'));
+    res.json(ifcFiles);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/models/db -> list models from database
+app.get('/api/models/db', (req, res) => {
+  db.all('SELECT id, name, created_at FROM models', [], (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
     res.json(rows);
   });
@@ -116,11 +125,11 @@ app.get('/api/models/:name/elements', (req, res) => {
   });
 });
 
-// POST /api/elements/:globalId/status
-app.post('/api/elements/:globalId/status', (req, res) => {
-  const globalId = req.params.globalId;
+// POST /api/models/:modelId/elements/:globalId/status
+app.post('/api/models/:modelId/elements/:globalId/status', (req, res) => {
+  const { modelId, globalId } = req.params;
   const { newStatus, userName } = req.body;
-  db.get('SELECT * FROM elements WHERE global_id = ?', [globalId], (err, el) => {
+  db.get('SELECT * FROM elements WHERE model_id = ? AND global_id = ?', [modelId, globalId], (err, el) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!el) return res.status(404).json({ error: 'Element not found' });
     const oldStatus = el.current_status;
@@ -136,7 +145,7 @@ app.post('/api/elements/:globalId/status', (req, res) => {
           [histId, el.id, oldStatus, newStatus, userName || null, now],
           (err3) => {
             if (err3) return res.status(500).json({ error: err3.message });
-            io.emit('elementUpdated', { globalId, newStatus, userName, last_modified_at: now });
+            io.emit('elementUpdated', { modelId, globalId, newStatus, userName, last_modified_at: now });
             res.json({ success: true });
           }
         );
@@ -145,11 +154,11 @@ app.post('/api/elements/:globalId/status', (req, res) => {
   });
 });
 
-// POST /api/elements/:globalId/comment
-app.post('/api/elements/:globalId/comment', (req, res) => {
-  const globalId = req.params.globalId;
+// POST /api/models/:modelId/elements/:globalId/comment
+app.post('/api/models/:modelId/elements/:globalId/comment', (req, res) => {
+  const { modelId, globalId } = req.params;
   const { text, authorName, status } = req.body;
-  db.get('SELECT * FROM elements WHERE global_id = ?', [globalId], (err, el) => {
+  db.get('SELECT * FROM elements WHERE model_id = ? AND global_id = ?', [modelId, globalId], (err, el) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!el) return res.status(404).json({ error: 'Element not found' });
     const now = new Date().toISOString();
@@ -171,14 +180,14 @@ app.post('/api/elements/:globalId/comment', (req, res) => {
                 [histId, el.id, el.current_status, status, authorName || null, now],
                 (err4) => {
                   if (err4) return res.status(500).json({ error: err4.message });
-                  io.emit('elementUpdated', { globalId, newStatus: status, userName: authorName, last_modified_at: now });
+                  io.emit('elementUpdated', { modelId, globalId, newStatus: status, userName: authorName, last_modified_at: now });
                   res.json({ success: true });
                 }
               );
             }
           );
         } else {
-          io.emit('commentAdded', { globalId, commentId });
+          io.emit('commentAdded', { modelId, globalId, commentId });
           res.json({ success: true });
         }
       }
@@ -186,10 +195,10 @@ app.post('/api/elements/:globalId/comment', (req, res) => {
   });
 });
 
-// GET comments
-app.get('/api/elements/:globalId/comments', (req, res) => {
-  const globalId = req.params.globalId;
-  db.get('SELECT id FROM elements WHERE global_id = ?', [globalId], (err, el) => {
+// GET /api/models/:modelId/elements/:globalId/comments
+app.get('/api/models/:modelId/elements/:globalId/comments', (req, res) => {
+  const { modelId, globalId } = req.params;
+  db.get('SELECT id FROM elements WHERE model_id = ? AND global_id = ?', [modelId, globalId], (err, el) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!el) return res.json({ comments: [] });
     db.all('SELECT * FROM comments WHERE element_id = ? ORDER BY created_at ASC', [el.id], (err2, rows) => {
@@ -199,10 +208,10 @@ app.get('/api/elements/:globalId/comments', (req, res) => {
   });
 });
 
-// GET history
-app.get('/api/elements/:globalId/history', (req, res) => {
-  const globalId = req.params.globalId;
-  db.get('SELECT id FROM elements WHERE global_id = ?', [globalId], (err, el) => {
+// GET /api/models/:modelId/elements/:globalId/history
+app.get('/api/models/:modelId/elements/:globalId/history', (req, res) => {
+  const { modelId, globalId } = req.params;
+  db.get('SELECT id FROM elements WHERE model_id = ? AND global_id = ?', [modelId, globalId], (err, el) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!el) return res.json({ history: [] });
     db.all('SELECT * FROM status_history WHERE element_id = ? ORDER BY timestamp ASC', [el.id], (err2, rows) => {

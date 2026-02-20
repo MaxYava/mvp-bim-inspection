@@ -1,4 +1,3 @@
-// Простая инициализация SQLite БД и helper функции
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 const dbFile = path.join(__dirname, 'data.sqlite');
@@ -25,7 +24,7 @@ function init() {
         current_status TEXT,
         last_modified_by TEXT,
         last_modified_at TEXT,
-        FOREIGN KEY (model_id) REFERENCES models(id)
+        FOREIGN KEY (model_id) REFERENCES models(id) ON DELETE CASCADE
       );
     `);
 
@@ -37,7 +36,7 @@ function init() {
         text TEXT,
         created_at TEXT,
         status_at_moment TEXT,
-        FOREIGN KEY (element_id) REFERENCES elements(id)
+        FOREIGN KEY (element_id) REFERENCES elements(id) ON DELETE CASCADE
       );
     `);
 
@@ -49,7 +48,7 @@ function init() {
         new_status TEXT,
         user_name TEXT,
         timestamp TEXT,
-        FOREIGN KEY (element_id) REFERENCES elements(id)
+        FOREIGN KEY (element_id) REFERENCES elements(id) ON DELETE CASCADE
       );
     `);
   });

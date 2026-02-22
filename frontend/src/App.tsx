@@ -1,14 +1,8 @@
 import React, { useEffect, useState, useRef } from 'react';
-import IfcViewer, { IfcViewerHandle } from './IfcViewer';
+import IfcViewer from './IfcViewer';
 import io from 'socket.io-client';
-import { 
-  getAvailableModels, 
-  fetchElements, 
-  postStatus, 
-  postComment, 
-  fetchComments, 
-  fetchHistory 
-} from './api';
+import { fetchElements, postStatus, postComment, fetchComments, fetchHistory } from './api';
+import { IfcViewerHandle } from './types';
 
 const SOCKET_URL = (import.meta.env.VITE_API_BASE || 'http://localhost:3000') as string;
 const socket = io(SOCKET_URL);
@@ -21,21 +15,18 @@ type ElementRow = {
   current_status: string;
 };
 
-type ModelInfo = {
-  id: string;      // UUID из БД
-  name: string;    // имя файла
-};
-
 export default function App() {
   const [role, setRole] = useState<'inspector' | 'fixer'>(() => (localStorage.getItem('role') as 'inspector' | 'fixer') || 'inspector');
   const [userName, setUserName] = useState<string>(() => localStorage.getItem('userName') || 'user1');
-  const [availableModels, setAvailableModels] = useState<string[]>([]); // имена файлов в папке models
-  const [loadedModels, setLoadedModels] = useState<ModelInfo[]>([]);    // модели, уже загруженные в БД
-  const [elementsMap, setElementsMap] = useState<Record<string, Record<string, ElementRow>>>({}); // modelId -> globalId -> row
-  const [selectedElement, setSelectedElement] = useState<{ modelId: string; globalId: string } | null>(null);
-  const [comments, setComments] = useState<any[]>([]);
-  const [history, setHistory] = useState<any[]>([]);
+  const [elements, setElements] = useState<Record<string, ElementRow>>({});
+  const [selectedGlobalId, setSelectedGlobalId] = useState<string | null>(null);
+  const [comments, setComments] = useState<Array<any>>([]);
+  const [history, setHistory] = useState<Array<any>>([]);
   const [commentText, setCommentText] = useState('');
+
+  // Состояния для списков файлов
+  const [availableFiles, setAvailableFiles] = useState<string[]>([]);
+  const [loadedFiles, setLoadedFiles] = useState<string[]>([]);
 
   const viewerRef = useRef<IfcViewerHandle>(null);
 
@@ -47,114 +38,156 @@ export default function App() {
     localStorage.setItem('userName', userName);
   }, [userName]);
 
-  // Загружаем список доступных файлов из папки models
+  // Загружаем список доступных IFC-файлов с бэкенда
   useEffect(() => {
-    getAvailableModels().then(setAvailableModels).catch(console.error);
+    fetchAvailableFiles();
   }, []);
 
-  // Загружаем уже загруженные модели из БД (при старте)
-  useEffect(() => {
-    fetch('/api/models/db')
-      .then(res => res.json())
-      .then((models: ModelInfo[]) => {
-        setLoadedModels(models);
-        // Загружаем элементы для каждой модели
-        models.forEach(model => {
-          fetchElements(model.name).then(res => {
-            const map: Record<string, ElementRow> = {};
-            res.elements.forEach((el: any) => {
-              map[el.global_id] = el;
-            });
-            setElementsMap(prev => ({ ...prev, [model.id]: map }));
-          });
-        });
-      })
-      .catch(console.error);
-  }, []);
+  const fetchAvailableFiles = async () => {
+    try {
+      const res = await fetch('http://localhost:3000/api/models/files');
+      const files = await res.json();
+      setAvailableFiles(files);
+    } catch (error) {
+      console.error('Failed to fetch file list:', error);
+    }
+  };
 
-  // socket updates
+  // socket updates (без изменений)
   useEffect(() => {
     socket.on('elementUpdated', (data: any) => {
-      const { modelId, globalId, newStatus, userName: u, last_modified_at } = data;
-      setElementsMap(prev => {
-        const modelMap = prev[modelId];
-        if (!modelMap || !modelMap[globalId]) return prev;
-        return {
-          ...prev,
-          [modelId]: {
-            ...modelMap,
-            [globalId]: { ...modelMap[globalId], current_status: newStatus, last_modified_by: u, last_modified_at }
-          }
-        };
+      const { globalId, newStatus, userName: u, last_modified_at } = data;
+      setElements(prev => {
+        const el = prev[globalId];
+        if (!el) return prev;
+        return { ...prev, [globalId]: { ...el, current_status: newStatus, last_modified_by: u, last_modified_at } };
       });
-      if (selectedElement && selectedElement.modelId === modelId && selectedElement.globalId === globalId) {
-        loadCommentsAndHistory(modelId, globalId);
+      if (selectedGlobalId === globalId) {
+        loadComments(globalId);
+        loadHistory(globalId);
       }
     });
     socket.on('commentAdded', (data: any) => {
-      const { modelId, globalId } = data;
-      if (selectedElement && selectedElement.modelId === modelId && selectedElement.globalId === globalId) {
-        loadCommentsAndHistory(modelId, globalId);
-      }
+      const { globalId } = data;
+      if (selectedGlobalId === globalId) loadComments(globalId);
     });
     return () => {
       socket.off('elementUpdated');
       socket.off('commentAdded');
     };
-  }, [selectedElement]);
+  }, [selectedGlobalId]);
 
-  async function loadCommentsAndHistory(modelId: string, globalId: string) {
-    const commentsRes = await fetchComments(modelId, globalId);
-    setComments(commentsRes.comments || []);
-    const historyRes = await fetchHistory(modelId, globalId);
-    setHistory(historyRes.history || []);
-  }
-
-  const handleElementSelected = (modelId: string | null, globalId: string | null, expressId?: number) => {
-    if (modelId && globalId) {
-      setSelectedElement({ modelId, globalId });
-      loadCommentsAndHistory(modelId, globalId);
+  // Обработчик выбора элемента
+  const onElementSelected = async (globalId: string | null) => {
+    setSelectedGlobalId(globalId);
+    setCommentText('');
+    if (globalId) {
+      await loadComments(globalId);
+      await loadHistory(globalId);
     } else {
-      setSelectedElement(null);
       setComments([]);
       setHistory([]);
     }
   };
 
-  const handleModelLoaded = (modelId: string, modelName: string) => {
-    setLoadedModels(prev => [...prev, { id: modelId, name: modelName }]);
-    // Загружаем элементы для новой модели
-    fetchElements(modelName).then(res => {
-      const map: Record<string, ElementRow> = {};
-      res.elements.forEach((el: any) => {
-        map[el.global_id] = el;
-      });
-      setElementsMap(prev => ({ ...prev, [modelId]: map }));
-    });
+  const loadComments = async (globalId: string) => {
+    const res = await fetchComments(globalId);
+    setComments(res.comments || []);
   };
 
-  const loadModel = async (modelName: string) => {
-    if (viewerRef.current) {
-      await viewerRef.current.loadModel(modelName);
-    }
+  const loadHistory = async (globalId: string) => {
+    const res = await fetchHistory(globalId);
+    setHistory(res.history || []);
   };
 
   const changeStatus = async (newStatus: string) => {
-    if (!selectedElement) return alert('Сначала выберите элемент в 3D-вьювере');
-    await postStatus(selectedElement.modelId, selectedElement.globalId, newStatus, userName);
+    if (!selectedGlobalId) return alert('Сначала выберите элемент в 3D-вьювере');
+    await postStatus(selectedGlobalId, newStatus, userName);
     // сокет обновит map
   };
 
   const sendComment = async (withStatus?: string) => {
-    if (!selectedElement) return alert('Выберите элемент');
-    await postComment(selectedElement.modelId, selectedElement.globalId, commentText, userName, withStatus);
+    if (!selectedGlobalId) return alert('Выберите элемент');
+    await postComment(selectedGlobalId, commentText, userName, withStatus);
     setCommentText('');
-    await loadCommentsAndHistory(selectedElement.modelId, selectedElement.globalId);
+    await loadComments(selectedGlobalId);
+  };
+
+  // Обработчики загрузки/выгрузки моделей
+  const handleModelLoaded = (fileName: string) => {
+    setLoadedFiles(prev => [...prev, fileName]);
+  };
+
+  const handleModelUnloaded = (fileName: string) => {
+    setLoadedFiles(prev => prev.filter(f => f !== fileName));
+  };
+
+  const handleFileClick = async (fileName: string) => {
+    if (loadedFiles.includes(fileName)) {
+      // Если уже загружен – выгружаем
+      if (viewerRef.current) {
+        await viewerRef.current.unloadModel(fileName);
+      }
+    } else {
+      // Если не загружен – загружаем
+      if (viewerRef.current) {
+        await viewerRef.current.loadModel(fileName);
+      }
+    }
   };
 
   return (
     <div className="app">
-      <div className="topbar">
+      {/* Верхняя панель со списками файлов (чипсы) */}
+      <div style={{ padding: '10px', borderBottom: '1px solid #ccc', background: '#f7f7f7' }}>
+        <div style={{ marginBottom: '10px' }}>
+          <h4 style={{ margin: '0 0 8px 0' }}>Доступные файлы</h4>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+            {availableFiles.map(file => (
+              <div
+                key={file}
+                onClick={() => handleFileClick(file)}
+                style={{
+                  padding: '4px 12px',
+                  backgroundColor: loadedFiles.includes(file) ? '#d4edda' : '#e9ecef',
+                  border: `1px solid ${loadedFiles.includes(file) ? '#28a745' : '#ced4da'}`,
+                  borderRadius: '20px',
+                  cursor: 'pointer',
+                  fontSize: '14px',
+                  transition: 'all 0.2s',
+                }}
+              >
+                {file}
+              </div>
+            ))}
+          </div>
+        </div>
+        <div>
+          <h4 style={{ margin: '0 0 8px 0' }}>Загруженные файлы</h4>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+            {loadedFiles.map(file => (
+              <div
+                key={file}
+                onClick={() => handleFileClick(file)}
+                style={{
+                  padding: '4px 12px',
+                  backgroundColor: '#c3e6cb',
+                  border: '1px solid #28a745',
+                  borderRadius: '20px',
+                  cursor: 'pointer',
+                  fontSize: '14px',
+                  fontWeight: 'bold',
+                }}
+              >
+                {file}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Нижняя часть: имя, роль, вьювер и правая панель (как в исходной версии) */}
+      <div style={{ padding: '8px', borderBottom: '1px solid #ddd', display: 'flex', gap: '12px', alignItems: 'center', background: '#f7f7f7' }}>
         <div>
           <label>Имя:</label>
           <input value={userName} onChange={(e) => setUserName(e.target.value)} />
@@ -166,58 +199,44 @@ export default function App() {
             <option value="fixer">Исправляющий</option>
           </select>
         </div>
-        <div className="role-indicator">Текущая роль: {role === 'inspector' ? 'Проверяющий' : 'Исправляющий'}</div>
-        <div style={{ marginLeft: 20 }}>
-          <span>Доступные модели:</span>
-          {availableModels.map(name => (
-            <button key={name} onClick={() => loadModel(name)} style={{ marginLeft: 8 }}>
-              {name}
-            </button>
-          ))}
-        </div>
-        <div style={{ marginLeft: 20 }}>
-          <span>Загруженные:</span>
-          {loadedModels.map(m => (
-            <span key={m.id} style={{ marginLeft: 8, background: '#eee', padding: '2px 6px', borderRadius: 4 }}>
-              {m.name}
-            </span>
-          ))}
-        </div>
+        <div style={{ fontWeight: 'bold' }}>Текущая роль: {role === 'inspector' ? 'Проверяющий' : 'Исправляющий'}</div>
       </div>
 
-      <div className="main">
-        <div className="viewer">
+      <div style={{ display: 'flex', height: 'calc(100vh - 130px)' }}>
+        <div style={{ flex: 1 }}>
           <IfcViewer
             ref={viewerRef}
-            onElementSelected={handleElementSelected}
+            onElementSelected={onElementSelected}
+            elementsStatuses={Object.fromEntries(Object.entries(elements).map(([k, v]) => [k, v.current_status]))}
             onModelLoaded={handleModelLoaded}
+            onModelUnloaded={handleModelUnloaded}
           />
         </div>
 
-        <div className="panel">
-          <h3>Элемент: {selectedElement ? `${selectedElement.modelId.slice(0,8)}/${selectedElement.globalId}` : '-'}</h3>
+        <div style={{ width: '360px', borderLeft: '1px solid #ddd', padding: '12px', overflowY: 'auto', background: '#fff' }}>
+          <h3>Элемент: {selectedGlobalId || '-'}</h3>
           <div>
             <strong>Текущий статус:</strong>{' '}
-            {selectedElement ? (elementsMap[selectedElement.modelId]?.[selectedElement.globalId]?.current_status || 'NOT_CHECKED') : '-'}
+            {selectedGlobalId ? (elements[selectedGlobalId]?.current_status || 'NOT_CHECKED') : '-'}
           </div>
 
-          <div className="actions">
-            <button onClick={() => changeStatus('OK')}>Пометить OK (зеленый)</button>
-            <button onClick={() => changeStatus('NOT_OK')}>Пометить NOT OK (красный)</button>
-            <button onClick={() => changeStatus('NOT_CHECKED')}>Пометить NOT CHECKED (серый)</button>
+          <div style={{ marginTop: '8px' }}>
+            <button onClick={() => changeStatus('OK')}>Пометить OK</button>
+            <button onClick={() => changeStatus('NOT_OK')}>Пометить NOT OK</button>
+            <button onClick={() => changeStatus('NOT_CHECKED')}>Пометить NOT CHECKED</button>
           </div>
 
-          <div className="comment-box">
+          <div style={{ marginTop: '16px' }}>
             <h4>Комментарий</h4>
-            <textarea value={commentText} onChange={(e) => setCommentText(e.target.value)} />
-            <div>
+            <textarea value={commentText} onChange={(e) => setCommentText(e.target.value)} style={{ width: '100%', height: '80px' }} />
+            <div style={{ marginTop: '8px' }}>
               <button onClick={() => sendComment()}>Отправить комментарий</button>
               <button onClick={() => sendComment('NOT_OK')}>Отправить + пометить NOT OK</button>
               <button onClick={() => sendComment('OK')}>Отправить + пометить OK</button>
             </div>
           </div>
 
-          <div className="history">
+          <div style={{ marginTop: '16px' }}>
             <h4>История статусов</h4>
             <ul>
               {history.map((h) => (
@@ -228,7 +247,7 @@ export default function App() {
             </ul>
           </div>
 
-          <div className="comments">
+          <div style={{ marginTop: '16px' }}>
             <h4>Комментарии</h4>
             <ul>
               {comments.map((c) => (
